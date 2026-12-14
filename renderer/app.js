@@ -58,8 +58,12 @@
   function iconFor(item) {
     if (item.isDir) return { cls: 'folder', ch: '📁' };
     const ext = item.ext;
-    if (['.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp', '.ico'].includes(ext)) return { cls: 'img', ch: '', svg: IMG_SVG };
-    if (['.mp4', '.mkv', '.avi', '.mov', '.wmv', '.webm'].includes(ext)) return { cls: 'vid', ch: '🎬' };
+    // 快捷方式：先显示占位（左下角小箭头角标），随后由 refreshLnkIcons 换成真实图标
+    if (ext === '.lnk') return { cls: 'file lnk', ch: '📃' };
+    // 图片：先显示线条占位，随后 refreshImageThumbs 换成真实缩略图（浏览器可解的 file:// 秒出，其余走 Shell）
+    if (['.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp', '.ico', '.svg', '.avif', '.jfif', '.apng', '.tif', '.tiff', '.heic', '.heif'].includes(ext)) return { cls: 'img', ch: '', svg: IMG_SVG };
+    // 视频：先显示占位，随后 refreshVideoThumbs 换成 Shell 提取的帧缩略图（与资源管理器一致）
+    if (['.mp4', '.mkv', '.avi', '.mov', '.wmv', '.webm', '.m4v', '.flv', '.3gp', '.mpg', '.mpeg', '.rmvb', '.mts', '.m2ts'].includes(ext)) return { cls: 'vid', ch: '🎬' };
     if (['.mp3', '.wav', '.flac', '.aac', '.m4a', '.ogg'].includes(ext)) return { cls: 'aud', ch: '🎵' };
     if (['.pdf'].includes(ext)) return { cls: 'pdf', ch: '📕' };
     if (['.doc', '.docx'].includes(ext)) return { cls: 'doc', ch: '📘' };
@@ -184,6 +188,141 @@
       ));
     }
     grid.appendChild(frag);
+    refreshLnkIcons();
+    refreshImageThumbs();
+    refreshVideoThumbs();
+  }
+
+  // ---------- 快捷方式(.lnk)：换成 Windows 系统真实图标 ----------
+  const lnkIconCache = new Map(); // 路径 -> dataURL（渲染端缓存，重渲染/缩放不再走 IPC）
+  async function refreshLnkIcons() {
+    const collect = () => [...$('file-grid').querySelectorAll('.file-item')]
+      .filter(el => extOf(el.dataset.name || '') === '.lnk');
+    let lnks = collect();
+    if (!lnks.length) return;
+    const need = [...new Set(lnks.map(el => el.dataset.path).filter(p => !lnkIconCache.has(p)))];
+    if (need.length) {
+      try {
+        const map = await api.icons.get(need);
+        if (map) for (const p of Object.keys(map)) lnkIconCache.set(p, map[p]);
+      } catch { /* 提取失败保持占位图标 */ }
+      // 导航/重渲染可能已发生，重新收集
+      lnks = collect();
+    }
+    for (const el of lnks) {
+      const url = lnkIconCache.get(el.dataset.path);
+      if (!url) continue;
+      const ic = el.querySelector('.ic');
+      if (ic && ic.dataset.lnkIcon !== url) {
+        ic.dataset.lnkIcon = url;
+        ic.classList.add('native');
+        ic.innerHTML = '<img alt="" draggable="false" src="' + url + '">';
+      }
+    }
+  }
+
+  // ---------- 图片/视频缩略图 ----------
+  const thumbUrlCache = new Map(); // 路径 -> dataURL（Shell 提取结果的渲染端缓存）
+  // 浏览器能直接解码的图片扩展名：file:// 秒出、零 IPC；其余（tif/heic 等）直接走 Shell 提取
+  const BROWSER_IMG = ['.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp', '.ico', '.svg', '.avif', '.jfif', '.apng'];
+
+  function fileUrl(p) {
+    const norm = String(p || '').replace(/\\/g, '/');
+    if (!norm) return '';
+    // UNC 路径 \\server\share → file://server/share；盘符路径 → file:///C:/...
+    if (norm.startsWith('//')) return 'file:' + encodeURI(norm);
+    return 'file:///' + encodeURI(norm).replace(/#/g, '%23'); // # 是 Windows 合法文件名字符，须转义
+  }
+
+  function applyThumb(ic, url) {
+    ic.dataset.thumb = '1';
+    const img = document.createElement('img');
+    img.className = 'thumb';
+    img.alt = '';
+    img.draggable = false;
+    img.decoding = 'async';
+    img.src = url;
+    ic.innerHTML = '';
+    ic.appendChild(img);
+  }
+
+  // 图片：优先 file:// 直接显示（懒加载、秒出）；解码失败或浏览器不支持的格式转交 Shell
+  async function refreshImageThumbs() {
+    const collect = () => [...$('file-grid').querySelectorAll('.file-item .ic.img')];
+    const shellNeed = new Set();
+    const fallback = new Map(); // ic -> 占位 HTML（最终失败时恢复）
+    for (const ic of collect()) {
+      if (ic.dataset.thumb) continue;
+      const el = ic.closest('.file-item');
+      const p = el && el.dataset.path;
+      if (!p) continue;
+      const cached = thumbUrlCache.get(p);
+      if (cached) { applyThumb(ic, cached); continue; }
+      if (!BROWSER_IMG.includes(extOf(el.dataset.name || ''))) { shellNeed.add(p); continue; }
+      ic.dataset.thumb = '1';
+      fallback.set(ic, ic.innerHTML);
+      const img = document.createElement('img');
+      img.className = 'thumb';
+      img.alt = '';
+      img.draggable = false;
+      img.loading = 'lazy';
+      img.decoding = 'async';
+      img.onerror = () => {
+        if (!ic.isConnected) return;
+        api.thumbs.get([p]).then(map => {
+          if (!ic.isConnected) return;
+          const url = map && map[p];
+          if (url) { thumbUrlCache.set(p, url); applyThumb(ic, url); }
+          else ic.innerHTML = fallback.get(ic) || ''; // 保持占位（dataset.thumb 不清，避免反复重试）
+        }).catch(() => {
+          if (ic.isConnected) ic.innerHTML = fallback.get(ic) || '';
+        });
+      };
+      img.src = fileUrl(p);
+      ic.innerHTML = '';
+      ic.appendChild(img);
+    }
+    if (shellNeed.size) {
+      try {
+        const map = await api.thumbs.get([...shellNeed]);
+        if (map) for (const p of Object.keys(map)) thumbUrlCache.set(p, map[p]);
+      } catch { /* 失败保留占位图标 */ }
+      for (const ic of collect()) {
+        if (ic.dataset.thumb) continue;
+        const el = ic.closest('.file-item');
+        const url = el && thumbUrlCache.get(el.dataset.path);
+        if (url) applyThumb(ic, url);
+      }
+    }
+  }
+
+  // 视频：统一走 Shell 缩略图管道（与资源管理器一致，取系统 handler 的帧；失败保留 🎬 占位）
+  async function refreshVideoThumbs() {
+    const collect = () => [...$('file-grid').querySelectorAll('.file-item .ic.vid')];
+    let vids = collect();
+    if (!vids.length) return;
+    const need = new Set();
+    for (const ic of vids) {
+      if (ic.dataset.thumb) continue;
+      const el = ic.closest('.file-item');
+      const p = el && el.dataset.path;
+      if (!p) continue;
+      const url = thumbUrlCache.get(p);
+      if (url) applyThumb(ic, url);
+      else need.add(p);
+    }
+    if (!need.size) return;
+    try {
+      const map = await api.thumbs.get([...need]);
+      if (map) for (const p of Object.keys(map)) thumbUrlCache.set(p, map[p]);
+    } catch { /* 失败保留占位图标 */ }
+    vids = collect(); // 导航/重渲染可能已发生，重新收集
+    for (const ic of vids) {
+      if (ic.dataset.thumb) continue;
+      const el = ic.closest('.file-item');
+      const url = el && thumbUrlCache.get(el.dataset.path);
+      if (url) applyThumb(ic, url);
+    }
   }
 
   // ---------- 排序：文件夹始终置顶，组内再按所选规则 ----------
@@ -225,8 +364,8 @@
     if (it.isDir) return '文件夹';
     const ext = (it.ext || '').replace(/^\./, '').toUpperCase();
     const known = {
-      JPG: 'JPEG 图像', JPEG: 'JPEG 图像', PNG: 'PNG 图像', GIF: 'GIF 图像', WEBP: 'WebP 图像', BMP: '位图图像', ICO: '图标文件',
-      MP4: '视频', MKV: '视频', AVI: '视频', MOV: '视频', WMV: '视频', WEBM: '视频',
+      JPG: 'JPEG 图像', JPEG: 'JPEG 图像', JFIF: 'JPEG 图像', PNG: 'PNG 图像', GIF: 'GIF 图像', WEBP: 'WebP 图像', AVIF: 'AVIF 图像', BMP: '位图图像', ICO: '图标文件', SVG: 'SVG 矢量图', APNG: 'APNG 图像', TIF: 'TIFF 图像', TIFF: 'TIFF 图像', HEIC: 'HEIC 图像', HEIF: 'HEIC 图像',
+      MP4: '视频', MKV: '视频', AVI: '视频', MOV: '视频', WMV: '视频', WEBM: '视频', M4V: '视频', FLV: '视频', '3GP': '视频', MPG: '视频', MPEG: '视频', RMVB: '视频', MTS: '视频', M2TS: '视频',
       MP3: '音频', WAV: '音频', FLAC: '音频', AAC: '音频', M4A: '音频', OGG: '音频',
       PDF: 'PDF 文档', DOC: 'Word 文档', DOCX: 'Word 文档', XLS: 'Excel 表格', XLSX: 'Excel 表格',
       PPT: 'PPT 演示文稿', PPTX: 'PPT 演示文稿', CSV: 'CSV 表格',
@@ -1653,6 +1792,9 @@
     const MARQUEE_THRESHOLD = 4;
 
     grid.addEventListener('mousedown', (e) => {
+      // 新一轮按下先复位“拖框结束”标记：若上一轮拖框的收尾 click 未被浏览器
+      // 合成（合成输入/跨元素释放时可能发生），残留标记会吞掉本次点击
+      suppressGridClick = false;
       if (e.button !== 0) return;
       // 重命名输入框等特殊控件不参与框选
       if (e.target.closest('.rename-input, input, button, .ctx-menu')) return;

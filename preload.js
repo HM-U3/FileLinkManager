@@ -94,6 +94,14 @@ contextBridge.exposeInMainWorld('api', {
   stat: {
     file: (p) => ipcRenderer.invoke('stat:file', p)
   },
+  // 快捷方式(.lnk)真实图标（批量取回 dataURL，主进程带缓存）
+  icons: {
+    get: (paths) => ipcRenderer.invoke('icons:get', paths)
+  },
+  // 图片/视频缩略图（Windows Shell IThumbnailProvider 提取，主进程带缓存）
+  thumbs: {
+    get: (paths) => ipcRenderer.invoke('thumbs:get', paths)
+  },
   // 系统能力（剪贴板等）
   sys: {
     copyText: (text) => ipcRenderer.invoke('sys:copy', text)

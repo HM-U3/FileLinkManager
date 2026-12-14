@@ -2,6 +2,9 @@ const { app, BrowserWindow, ipcMain, shell, Tray, Menu, nativeImage, screen, cli
 const path = require('path');
 const fs = require('fs');
 const fsp = require('fs/promises');
+const crypto = require('crypto');
+const os = require('os');
+const { execFile } = require('child_process');
 
 const isDev = !app.isPackaged;
 
@@ -988,6 +991,347 @@ ipcMain.handle('stat:file', async (e, p) => {
   } catch (err) {
     return { ok: false, error: err.message };
   }
+});
+
+// ============================================================
+// IPC: 快捷方式(.lnk)真实图标提取
+// SHGetFileInfo → PNG(base64)；内存 + 磁盘双层缓存，按 路径+mtime 失效
+// PowerShell 批量执行并串行排队，避免并发拉起多个进程
+// ============================================================
+const lnkIconMem = new Map(); // 路径 -> dataURL（会话内缓存）
+const lnkIconDir = path.join(app.getPath('userData'), 'icon-cache');
+const LNK_ICON_MAX_AGE = 14 * 86400 * 1000;
+let lnkIconSwept = false;
+let lnkIconQueue = Promise.resolve();
+
+const LNK_ICON_PS = [
+  'param([string]$InFile, [string]$OutFile)',
+  "$ErrorActionPreference = 'SilentlyContinue'",
+  'Add-Type -TypeDefinition @"',
+  'using System;',
+  'using System.Runtime.InteropServices;',
+  '[StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]',
+  // 必须是 struct：class + [ref] 在 PS5.1 下封送时会 AccessViolation 崩溃
+  'public struct FlmSHFILEINFO {',
+  '    public IntPtr hIcon;',
+  '    public int iIcon;',
+  '    public uint dwAttributes;',
+  '    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]',
+  '    public string szDisplayName;',
+  '    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 80)]',
+  '    public string szTypeName;',
+  '}',
+  'public static class FlmShell {',
+  '    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]',
+  '    public static extern IntPtr SHGetFileInfoW(string pszPath, uint dwFileAttributes, ref FlmSHFILEINFO psfi, uint cbFileInfo, uint uFlags);',
+  '    [DllImport("user32.dll", SetLastError = true)]',
+  '    public static extern bool DestroyIcon(IntPtr hIcon);',
+  '}',
+  '"@',
+  'Add-Type -AssemblyName System.Drawing',
+  '$map = @{}',
+  // PS5.1 坑：ConvertFrom-Json 对多元素数组作为单个对象输出，再用 @() 包裹会多一层
+  // 嵌套（foreach 拿到整个数组、路径被空格拼接）。直接 foreach 遍历转换结果即可。
+  '$parsed = Get-Content -LiteralPath $InFile -Raw -Encoding UTF8 | ConvertFrom-Json',
+  '$size = [System.Runtime.InteropServices.Marshal]::SizeOf([type][FlmSHFILEINFO])',
+  'foreach ($p in $parsed) {',
+  '    if (-not $p -or $p -isnot [string]) { continue }',
+  '    try {',
+  '        if (-not (Test-Path -LiteralPath $p)) { continue }',
+  '        $fi = New-Object FlmSHFILEINFO',
+  '        $null = [FlmShell]::SHGetFileInfoW([string]$p, 0, [ref]$fi, $size, 0x100)',
+  '        if ($fi.hIcon -ne [IntPtr]::Zero) {',
+  '            $ic = [System.Drawing.Icon]::FromHandle($fi.hIcon)',
+  '            $bmp = $ic.ToBitmap()',
+  '            $ms = New-Object System.IO.MemoryStream',
+  '            $bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)',
+  '            $map[$p] = [Convert]::ToBase64String($ms.ToArray())',
+  '            $ms.Dispose(); $bmp.Dispose(); $ic.Dispose()',
+  '            [FlmShell]::DestroyIcon($fi.hIcon) | Out-Null',
+  '        }',
+  '    } catch { }',
+  '}',
+  '$json = ConvertTo-Json -InputObject $map -Compress',
+  'if (-not $json) { $json = "{}" }',
+  '[System.IO.File]::WriteAllText($OutFile, $json, (New-Object System.Text.UTF8Encoding($false)))',
+  ''
+].join('\r\n');
+
+function lnkIconCacheFile(p, mtimeMs) {
+  const key = crypto.createHash('sha1').update(p.toLowerCase() + '|' + Math.round(mtimeMs)).digest('hex');
+  return path.join(lnkIconDir, key + '.b64');
+}
+
+function runLnkIconExtract(paths) {
+  const job = async () => {
+    const tag = Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+    const inFile = path.join(os.tmpdir(), 'flm-lnk-' + tag + '.json');
+    const outFile = inFile + '.out';
+    const scriptFile = path.join(os.tmpdir(), 'flm-lnk-icon.ps1');
+    try {
+      await fsp.writeFile(inFile, JSON.stringify(paths), 'utf8');
+      if (!fs.existsSync(scriptFile)) await fsp.writeFile(scriptFile, LNK_ICON_PS, 'utf8');
+      await new Promise((resolve, reject) => {
+        execFile('powershell.exe',
+          ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', scriptFile,
+            '-InFile', inFile, '-OutFile', outFile],
+          { timeout: 60000, windowsHide: true, maxBuffer: 32 * 1024 * 1024 },
+          (err) => (err ? reject(err) : resolve()));
+      });
+      const raw = await fsp.readFile(outFile, 'utf8').catch(() => '');
+      return JSON.parse(raw.replace(/^\uFEFF/, '')) || {};
+    } catch {
+      return {};
+    } finally {
+      fsp.unlink(inFile).catch(() => { });
+      fsp.unlink(outFile).catch(() => { });
+    }
+  };
+  const run = lnkIconQueue.then(job, job);
+  lnkIconQueue = run.catch(() => { });
+  return run;
+}
+
+// 批量取 .lnk 真实图标；返回 {路径: dataURL}，取不到的路径不返回（渲染端保留占位图）
+ipcMain.handle('icons:get', async (e, paths) => {
+  const out = {};
+  try {
+    if (!Array.isArray(paths)) return out;
+    const uniq = [...new Set(paths.filter(p => typeof p === 'string' && p.toLowerCase().endsWith('.lnk')))].slice(0, 400);
+    if (!uniq.length) return out;
+    if (!lnkIconSwept) {
+      lnkIconSwept = true;
+      // 首次用到时清理 14 天未读取的图标缓存文件（mtime 键变了会留下旧文件）
+      (async () => {
+        try {
+          for (const f of await fsp.readdir(lnkIconDir)) {
+            const fp = path.join(lnkIconDir, f);
+            const st = await fsp.stat(fp).catch(() => null);
+            if (st && Date.now() - st.atimeMs > LNK_ICON_MAX_AGE) await fsp.unlink(fp).catch(() => { });
+          }
+        } catch { /* 目录不存在等情况忽略 */ }
+      })();
+    }
+    const pending = [];
+    for (const p of uniq) {
+      const hit = lnkIconMem.get(p);
+      if (hit) { out[p] = hit; continue; }
+      let cf = null;
+      try {
+        const st = await fsp.stat(p);
+        cf = lnkIconCacheFile(p, st.mtimeMs);
+        const b64 = await fsp.readFile(cf, 'utf8');
+        if (b64) {
+          const url = 'data:image/png;base64,' + b64;
+          out[p] = url;
+          lnkIconMem.set(p, url);
+          continue;
+        }
+      } catch { /* 无磁盘缓存或 lnk 不存在 */ }
+      pending.push({ p, cf });
+    }
+    if (pending.length) {
+      const map = await runLnkIconExtract(pending.map(x => x.p));
+      await fsp.mkdir(lnkIconDir, { recursive: true }).catch(() => { });
+      for (const { p, cf } of pending) {
+        const b64 = map[p];
+        if (typeof b64 !== 'string' || !b64) continue;
+        const url = 'data:image/png;base64,' + b64;
+        out[p] = url;
+        lnkIconMem.set(p, url);
+        if (cf) await fsp.writeFile(cf, b64, 'utf8').catch(() => { });
+      }
+    }
+  } catch { }
+  return out;
+});
+
+// ============================================================
+// IPC: 图片/视频缩略图（Windows Shell IShellItemImageFactory —— 与资源管理器同一条管道）
+// 视频与浏览器解不了的图片（tif/heic 等）走此通道；PNG(base64)，
+// 内存 + 磁盘双层缓存按 路径+mtime 失效，PowerShell 批量执行并串行排队
+// ============================================================
+const thumbMem = new Map(); // '路径|mtime' -> dataURL（会话内缓存）
+const thumbDir = path.join(app.getPath('userData'), 'thumb-cache');
+const THUMB_MAX_AGE = 14 * 86400 * 1000;
+const THUMB_CX = 256;
+let thumbSwept = false;
+let thumbQueue = Promise.resolve();
+// 与渲染端 iconFor 的图片/视频分类保持一致，名单外的请求直接忽略
+const THUMB_EXTS = new Set([
+  '.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp', '.ico', '.svg', '.avif', '.jfif', '.apng', '.tif', '.tiff', '.heic', '.heif',
+  '.mp4', '.mkv', '.avi', '.mov', '.wmv', '.webm', '.m4v', '.flv', '.3gp', '.mpg', '.mpeg', '.rmvb', '.mts', '.m2ts'
+]);
+
+const THUMB_PS = [
+  'param([string]$InFile, [string]$OutFile)',
+  "$ErrorActionPreference = 'SilentlyContinue'",
+  // 必须显式给引用集，Add-Type 默认不一定包含 System.Drawing
+  'Add-Type -ReferencedAssemblies "System.dll","System.Drawing.dll" -TypeDefinition @"',
+  'using System;',
+  'using System.Drawing;',
+  'using System.Drawing.Imaging;',
+  'using System.IO;',
+  'using System.Runtime.InteropServices;',
+  // 与资源管理器相同的缩略图管道：SHCreateItemFromParsingName -> IShellItemImageFactory::GetImage
+  // IID 取自 Windows SDK ShObjIdl_core.h（bcc18b79-...，网传的 b196b286 是错的，QI 会 E_NOINTERFACE）
+  '[ComImport, Guid("43826d1e-e718-42ee-bc55-a1e261c37bfe"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]',
+  'interface IShellItem { }',
+  '[StructLayout(LayoutKind.Sequential)]',
+  'public struct SIZE { public int cx; public int cy; }',
+  '[ComImport, Guid("bcc18b79-ba16-442f-80c4-8a59c30c463b"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]',
+  'interface IShellItemImageFactory {',
+  '    [PreserveSig]',
+  '    int GetImage(SIZE size, int flags, out IntPtr phbm);',
+  '}',
+  'public static class FlmThumb {',
+  '    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]',
+  '    static extern int SHCreateItemFromParsingName(string pszPath, IntPtr pbc, ref Guid riid, out IntPtr ppv);',
+  '    [DllImport("gdi32.dll")]',
+  '    static extern bool DeleteObject(IntPtr hObject);',
+  // THUMBNAILONLY：只取内容缩略图，取不到时干净失败（0x8004B200），
+  // 渲染端保留风格化占位图标 —— 与资源管理器对无缩略图文件显示类型图标的行为一致
+  '    const int SIIGBF_THUMBNAILONLY = 0x8;',
+  '    public static string GetThumbPng(string p, int cx) {',
+  '        IntPtr pItem = IntPtr.Zero, pFactory = IntPtr.Zero;',
+  '        try {',
+  '            Guid iid = typeof(IShellItem).GUID;',
+  '            if (SHCreateItemFromParsingName(p, IntPtr.Zero, ref iid, out pItem) != 0 || pItem == IntPtr.Zero) return null;',
+  '            Guid iidF = typeof(IShellItemImageFactory).GUID;',
+  '            if (Marshal.QueryInterface(pItem, ref iidF, out pFactory) != 0 || pFactory == IntPtr.Zero) return null;',
+  '            IShellItemImageFactory fac = (IShellItemImageFactory)Marshal.GetObjectForIUnknown(pFactory);',
+  '            SIZE sz; sz.cx = cx; sz.cy = cx;',
+  '            IntPtr hbm;',
+  '            if (fac.GetImage(sz, SIIGBF_THUMBNAILONLY, out hbm) != 0 || hbm == IntPtr.Zero) return null;',
+  '            try {',
+  // WTS 缩略图可能带 alpha（WTS_ARGB 为预乘值），统一合成到白底再存 PNG，与资源管理器观感一致
+  '                using (Bitmap src = Image.FromHbitmap(hbm))',
+  '                using (Bitmap dst = new Bitmap(src.Width, src.Height))',
+  '                using (Graphics g = Graphics.FromImage(dst))',
+  '                using (MemoryStream ms = new MemoryStream()) {',
+  '                    g.Clear(Color.White);',
+  '                    g.DrawImage(src, 0, 0, src.Width, src.Height);',
+  '                    dst.Save(ms, ImageFormat.Png);',
+  '                    return Convert.ToBase64String(ms.ToArray());',
+  '                }',
+  '            } finally { DeleteObject(hbm); }',
+  '        } finally {',
+  '            if (pFactory != IntPtr.Zero) Marshal.Release(pFactory);',
+  '            if (pItem != IntPtr.Zero) Marshal.Release(pItem);',
+  '        }',
+  '    }',
+  '}',
+  '"@',
+  '$map = @{}',
+  // PS5.1 坑：ConvertFrom-Json 对多元素数组作为单个对象输出，直接 foreach 遍历转换结果即可
+  '$parsed = Get-Content -LiteralPath $InFile -Raw -Encoding UTF8 | ConvertFrom-Json',
+  'foreach ($p in $parsed) {',
+  '    if (-not $p -or $p -isnot [string]) { continue }',
+  '    try {',
+  '        if (-not (Test-Path -LiteralPath $p)) { continue }',
+  '        $b64 = [FlmThumb]::GetThumbPng([string]$p, ' + THUMB_CX + ')',
+  '        if ($b64) { $map[$p] = $b64 }',
+  '    } catch { }',
+  '}',
+  '$json = ConvertTo-Json -InputObject $map -Compress',
+  'if (-not $json) { $json = "{}" }',
+  '[System.IO.File]::WriteAllText($OutFile, $json, (New-Object System.Text.UTF8Encoding($false)))',
+  ''
+].join('\r\n');
+
+function thumbCacheFile(p, mtimeMs) {
+  const key = crypto.createHash('sha1').update(p.toLowerCase() + '|' + Math.round(mtimeMs) + '|' + THUMB_CX).digest('hex');
+  return path.join(thumbDir, key + '.b64');
+}
+
+function runThumbExtract(paths) {
+  const job = async () => {
+    const tag = Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+    const inFile = path.join(os.tmpdir(), 'flm-thumb-' + tag + '.json');
+    const outFile = inFile + '.out';
+    const scriptFile = path.join(os.tmpdir(), 'flm-thumb.ps1');
+    try {
+      await fsp.writeFile(inFile, JSON.stringify(paths), 'utf8');
+      // 每次都覆写脚本，避免磁盘残留旧版（串行队列保证不与运行中的进程冲突）
+      await fsp.writeFile(scriptFile, THUMB_PS, 'utf8');
+      await new Promise((resolve, reject) => {
+        execFile('powershell.exe',
+          ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', scriptFile,
+            '-InFile', inFile, '-OutFile', outFile],
+          { timeout: 120000, windowsHide: true, maxBuffer: 32 * 1024 * 1024 },
+          (err) => (err ? reject(err) : resolve()));
+      });
+      const raw = await fsp.readFile(outFile, 'utf8').catch(() => '');
+      return JSON.parse(raw.replace(/^\uFEFF/, '')) || {};
+    } catch {
+      return {};
+    } finally {
+      fsp.unlink(inFile).catch(() => { });
+      fsp.unlink(outFile).catch(() => { });
+    }
+  };
+  const run = thumbQueue.then(job, job);
+  thumbQueue = run.catch(() => { });
+  return run;
+}
+
+// 批量取图片/视频缩略图；返回 {路径: dataURL}，取不到的不返回（渲染端保留占位图）
+ipcMain.handle('thumbs:get', async (e, paths) => {
+  const out = {};
+  try {
+    if (!Array.isArray(paths)) return out;
+    const uniq = [...new Set(paths.filter(p => typeof p === 'string' && THUMB_EXTS.has(path.extname(p).toLowerCase())))].slice(0, 300);
+    if (!uniq.length) return out;
+    if (!thumbSwept) {
+      thumbSwept = true;
+      // 首次用到时清理 14 天未读取的缩略图缓存（mtime 变更会留下旧文件）
+      (async () => {
+        try {
+          for (const f of await fsp.readdir(thumbDir)) {
+            const fp = path.join(thumbDir, f);
+            const st = await fsp.stat(fp).catch(() => null);
+            if (st && Date.now() - st.atimeMs > THUMB_MAX_AGE) await fsp.unlink(fp).catch(() => { });
+          }
+        } catch { /* 目录不存在等情况忽略 */ }
+      })();
+    }
+    const pending = [];
+    for (const p of uniq) {
+      const st = await fsp.stat(p).catch(() => null);
+      if (!st || !st.isFile()) continue;
+      const key = p.toLowerCase() + '|' + Math.round(st.mtimeMs);
+      const hit = thumbMem.get(key);
+      if (hit) { out[p] = hit; continue; }
+      const cf = thumbCacheFile(p, st.mtimeMs);
+      try {
+        const b64 = await fsp.readFile(cf, 'utf8');
+        if (b64) {
+          const url = 'data:image/png;base64,' + b64;
+          out[p] = url;
+          thumbMem.set(key, url);
+          continue;
+        }
+      } catch { /* 无磁盘缓存 */ }
+      pending.push({ p, cf, key });
+    }
+    if (pending.length) {
+      await fsp.mkdir(thumbDir, { recursive: true }).catch(() => { });
+      // 每批 25 个：视频提取耗时不定，控制单个 PowerShell 进程的运行时长
+      for (let i = 0; i < pending.length; i += 25) {
+        const chunk = pending.slice(i, i + 25);
+        const map = await runThumbExtract(chunk.map(x => x.p));
+        for (const { p, cf, key } of chunk) {
+          const b64 = map[p];
+          if (typeof b64 !== 'string' || !b64) continue;
+          const url = 'data:image/png;base64,' + b64;
+          out[p] = url;
+          thumbMem.set(key, url);
+          if (cf) await fsp.writeFile(cf, b64, 'utf8').catch(() => { });
+        }
+      }
+    }
+  } catch { }
+  return out;
 });
 
 // ============================================================

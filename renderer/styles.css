@@ -297,6 +297,10 @@ body {
   flex: 1;
   overflow: auto;
   padding: 12px;
+  /* flex 列布局：表头固定高度不参与收缩，#file-grid 撑满末项下方剩余区域，
+     否则列表视图下空白属于 .grid-wrap，按住空白处拉不起框选 */
+  display: flex;
+  flex-direction: column;
 }
 /* --ic-size 由 JS 按缩放设置；网格列宽随图标尺寸联动 */
 .file-grid {
@@ -306,6 +310,9 @@ body {
   gap: 6px;
   align-content: start;
   min-height: 100%;
+  /* 作为 .grid-wrap 的 flex 子项：放大填满空白（框选/点击清除需要），
+     收缩系数 0 保证内容多时盒子按内容撑高、由 .grid-wrap 正常滚动 */
+  flex: 1 0 auto;
 }
 .file-item {
   display: flex;
@@ -355,6 +362,40 @@ body {
   filter: drop-shadow(0 2px 4px rgba(0,0,0,.4));
 }
 .file-item .ic.folder { color: var(--warning); }
+/* ============ 快捷方式(.lnk) ============ */
+/* 占位图标画资源管理器式小箭头角标；真实图标(.native)自带 Windows 箭头，不重复画 */
+.file-item .ic.lnk { position: relative; }
+.file-item .ic.lnk:not(.native)::after {
+  content: '';
+  position: absolute;
+  left: 1%;
+  bottom: 1%;
+  width: 42%;
+  height: 42%;
+  min-width: 8px;
+  min-height: 8px;
+  background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Ccircle cx='12' cy='12' r='11' fill='%23f7f7fa' stroke='%238b9099' stroke-width='1.5'/%3E%3Cpath d='M8.5 15.5 15.5 8.5M10.5 8.5H15.5V13.5' fill='none' stroke='%233b3f46' stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") no-repeat center / contain;
+  pointer-events: none;
+}
+/* 真实图标（主进程提取的系统 PNG）：block 避免基线间隙，1em 跟随各处字号 */
+.file-item .ic.native img {
+  display: block;
+  width: 1em;
+  height: 1em;
+}
+/* ============ 图片/视频缩略图 ============ */
+/* file:// 即时图片与 Shell 提取的缩略图共用；1em 跟随图标字号，contain 保比例 */
+.file-item .ic .thumb {
+  display: block;
+  width: 1em;
+  height: 1em;
+  object-fit: contain;
+  border: 1px solid rgba(255, 255, 255, .10);
+  border-radius: 3px;
+}
+/* 资源管理器风格底色：图片留白边、视频留黑边 */
+.file-item .ic.img .thumb { background: #fff; }
+.file-item .ic.vid .thumb { background: #000; }
 /* 图片：简约线条图标（太阳 + 两座山），1em 跟随各处 .ic 字号 */
 .ic-img {
   display: block;
@@ -411,6 +452,9 @@ body {
   font-size: clamp(16px, calc(var(--ic-size) * 0.5), 30px);
   margin: 0;
   text-align: center;
+  /* 收缩到内容宽，使 .lnk 箭头角标能贴住图标而不是 28px 轨道的角 */
+  width: auto;
+  justify-self: center;
 }
 .file-grid.view-list .name-cell {
   flex-direction: row;
@@ -448,6 +492,8 @@ body {
   display: grid;
   gap: 8px;
   align-items: center;
+  /* 行很多时不得被 flex 压缩（默认 shrink:1 会在内容超高时压扁表头） */
+  flex: 0 0 auto;
   /* 与行内边距一致，保证各列分隔线上下对齐 */
   padding: 6px 10px;
   margin: 0 2px 4px;
@@ -1398,46 +1444,6 @@ body.col-resizing * { cursor: col-resize !important; }
 .copy-btn.copied { border-color: var(--success); color: var(--success); }
 .about-credit {
   padding: 10px 2px 2px;
-  font-size: 11px;
-  color: var(--text-faint);
-}
-
-/* ===== 设置：赞赏与捐赠 ===== */
-.donate-wrap {
-  max-width: 440px;
-  margin: 0 auto;
-  padding: 10px 0 24px;
-  text-align: center;
-}
-.donate-title {
-  font-size: 18px;
-  font-weight: 700;
-  letter-spacing: .5px;
-}
-.donate-text {
-  margin: 16px auto 18px;
-  padding: 14px 18px;
-  max-width: 400px;
-  font-size: 13px;
-  line-height: 2;
-  color: var(--text);
-  background: var(--bg);
-  border: 1px solid var(--border);
-  border-radius: 12px;
-}
-.donate-qr {
-  display: block;
-  width: 280px;
-  max-width: 80%;
-  margin: 0 auto;
-  border-radius: 14px;
-  border: 1px solid var(--border);
-  box-shadow: 0 6px 24px rgba(0, 0, 0, .35);
-  user-select: none;
-  -webkit-user-drag: none;
-}
-.donate-thanks {
-  margin-top: 12px;
   font-size: 11px;
   color: var(--text-faint);
 }
